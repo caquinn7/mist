@@ -4,6 +4,7 @@ import gleam/bytes_tree
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom.{type Atom}
 import gleam/erlang/process.{type Pid}
+import gleam/http/request
 import gleam/option.{None, Some}
 import gleam/string
 import glisten/socket.{type ListenSocket, type Socket}
@@ -11,6 +12,7 @@ import glisten/tcp
 import glisten/transport
 import gramps/websocket.{Complete, Continuation, Data, Incomplete, TextFrame}
 import mist
+import mist/internal/http as internal_http
 import mist/internal/next
 import mist/internal/websocket as internal_websocket
 
@@ -326,6 +328,159 @@ pub fn it_runs_on_close_and_exits_normally_when_http_caller_exits_before_handoff
   assert await_monitor_down(ws_monitor) == process.Normal
 }
 
+pub fn it_sends_1011_close_frame_and_eof_when_factory_start_exits_test() {
+  let stopped_factory = process.new_name("stopped_mist_factory")
+
+  use port <- with_mist_server(fn(req) {
+    let broken_req =
+      request.set_body(
+        req,
+        internal_http.Connection(..req.body, factory_name: stopped_factory),
+      )
+    mist.websocket(
+      request: broken_req,
+      on_init: fn(_) { #(Nil, None) },
+      on_close: fn(_) { Nil },
+      handler: fn(state, _msg, _conn) { mist.continue(state) },
+    )
+  })
+
+  let #(headers, body) =
+    send_raw_request_until_eof(port, websocket_upgrade_request(None))
+
+  assert string.starts_with(headers, "HTTP/1.1 101 ")
+  assert body == unexpected_condition_close_frame
+}
+
+pub fn it_handles_tls_websocket_handoff_buffered_messages_and_frames_test() {
+  let closed = process.new_subject()
+
+  use port <- with_tls_mist_server(fn(req) {
+    mist.websocket(
+      request: req,
+      on_init: fn(_) {
+        let subj = process.new_subject()
+        process.send(subj, "first")
+        process.send(subj, "second")
+        let selector = process.new_selector() |> process.select(subj)
+        #(Nil, Some(selector))
+      },
+      on_close: fn(_) { process.send(closed, Nil) },
+      handler: fn(state, msg, conn) {
+        case msg {
+          mist.Custom(text) -> {
+            let assert Ok(Nil) = mist.send_text_frame(conn, text)
+            mist.continue(state)
+          }
+          mist.Text(text) -> {
+            let assert Ok(Nil) = mist.send_text_frame(conn, "echo:" <> text)
+            mist.stop()
+          }
+          _ -> mist.continue(state)
+        }
+      },
+    )
+  })
+
+  let socket = connect_tls_loopback(port)
+  use <- exception.defer(fn() { close_tls_socket(socket) })
+
+  send_tls_raw(socket, bit_array.from_string(websocket_upgrade_request(None)))
+  let assert Ok(headers) = bit_array.to_string(read_tls_headers(socket, <<>>))
+  assert string.starts_with(headers, "HTTP/1.1 101 ")
+
+  // Send a masked Text frame with payload "hi" immediately after 101.
+  send_tls_raw(socket, <<0x81, 0x82, 0, 0, 0, 0, "hi":utf8>>)
+  let body = read_tls_until_eof(socket, <<>>)
+
+  let expected =
+    bytes_tree.new()
+    |> bytes_tree.append_tree(websocket.encode_text_frame("first", None, None))
+    |> bytes_tree.append_tree(websocket.encode_text_frame("second", None, None))
+    |> bytes_tree.append_tree(websocket.encode_text_frame("echo:hi", None, None))
+    |> bytes_tree.append(normal_close_frame)
+    |> bytes_tree.to_bit_array
+
+  assert body == expected
+  assert process.receive(closed, 1000) == Ok(Nil)
+}
+
+pub fn it_handles_tls_websocket_post_101_failures_and_early_stop_test() {
+  let dead_pid = spawn_exited_process()
+  let stopped_factory = process.new_name("stopped_tls_mist_factory")
+  let closed = process.new_subject()
+
+  use port <- with_tls_mist_server(fn(req) {
+    case req.path {
+      "/panic" ->
+        mist.websocket(
+          request: req,
+          on_init: fn(_) { panic as "boom in tls websocket on_init" },
+          on_close: fn(_) { Nil },
+          handler: fn(state, _msg, _conn) { mist.continue(state) },
+        )
+      "/factory-down" -> {
+        let broken_req =
+          request.set_body(
+            req,
+            internal_http.Connection(..req.body, factory_name: stopped_factory),
+          )
+        mist.websocket(
+          request: broken_req,
+          on_init: fn(_) { #(Nil, None) },
+          on_close: fn(_) { Nil },
+          handler: fn(state, _msg, _conn) { mist.continue(state) },
+        )
+      }
+      _ ->
+        mist.websocket(
+          request: req,
+          on_init: fn(_) {
+            let monitor = process.monitor(dead_pid)
+            let selector =
+              process.new_selector()
+              |> process.select_specific_monitor(monitor, fn(_) { Nil })
+            #(Nil, Some(selector))
+          },
+          on_close: fn(_) { process.send(closed, Nil) },
+          handler: fn(state, msg, _conn) {
+            case msg {
+              mist.Custom(Nil) -> mist.stop()
+              _ -> mist.continue(state)
+            }
+          },
+        )
+    }
+  })
+
+  let #(panic_headers, panic_body) =
+    send_tls_request_until_eof(
+      port,
+      websocket_upgrade_request_for_path("/panic", Some("permessage-deflate")),
+    )
+  assert string.starts_with(panic_headers, "HTTP/1.1 101 ")
+  assert panic_body == unexpected_condition_close_frame
+
+  let #(factory_headers, factory_body) =
+    send_tls_request_until_eof(
+      port,
+      websocket_upgrade_request_for_path("/factory-down", None),
+    )
+  assert string.starts_with(factory_headers, "HTTP/1.1 101 ")
+  assert factory_body == unexpected_condition_close_frame
+
+  repeat(10, fn() {
+    let #(headers, body) =
+      send_tls_request_until_eof(
+        port,
+        websocket_upgrade_request_for_path("/early-stop", None),
+      )
+    assert string.starts_with(headers, "HTTP/1.1 101 ")
+    assert body == normal_close_frame
+    assert process.receive(closed, 1000) == Ok(Nil)
+  })
+}
+
 fn with_mist_server(handler, run: fn(Int) -> a) -> a {
   let ready = process.new_subject()
   let assert Ok(server) =
@@ -333,6 +488,25 @@ fn with_mist_server(handler, run: fn(Int) -> a) -> a {
     |> mist.new
     |> mist.bind("127.0.0.1")
     |> mist.port(0)
+    |> mist.after_start(fn(port, _, _) { process.send(ready, port) })
+    |> mist.start
+  use <- exception.defer(fn() { stop_process(server.pid) })
+
+  let assert Ok(port) = process.receive(ready, 1000)
+  run(port)
+}
+
+fn with_tls_mist_server(handler, run: fn(Int) -> a) -> a {
+  let #(certfile, keyfile, dir) = create_tls_files()
+  use <- exception.defer(fn() { cleanup_tls_files(dir) })
+
+  let ready = process.new_subject()
+  let assert Ok(server) =
+    handler
+    |> mist.new
+    |> mist.bind("127.0.0.1")
+    |> mist.port(0)
+    |> mist.with_tls(certfile:, keyfile:)
     |> mist.after_start(fn(port, _, _) { process.send(ready, port) })
     |> mist.start
   use <- exception.defer(fn() { stop_process(server.pid) })
@@ -404,11 +578,20 @@ fn stop_process(pid: Pid) -> Nil {
 }
 
 fn websocket_upgrade_request(extensions: option.Option(String)) -> String {
+  websocket_upgrade_request_for_path("/", extensions)
+}
+
+fn websocket_upgrade_request_for_path(
+  path: String,
+  extensions: option.Option(String),
+) -> String {
   let ext_header = case extensions {
     Some(value) -> "Sec-WebSocket-Extensions: " <> value <> "\r\n"
     None -> ""
   }
-  "GET / HTTP/1.1\r\n"
+  "GET "
+  <> path
+  <> " HTTP/1.1\r\n"
   <> "Host: localhost\r\n"
   <> "Connection: Upgrade\r\n"
   <> "Upgrade: websocket\r\n"
@@ -495,3 +678,69 @@ fn gen_tcp_send(socket: RawSocket, bytes: BitArray) -> Dynamic
 
 @external(erlang, "gen_tcp", "close")
 fn gen_tcp_close(socket: RawSocket) -> Atom
+
+type TlsSocket
+
+fn send_tls_request_until_eof(
+  port: Int,
+  raw_request: String,
+) -> #(String, BitArray) {
+  let socket = connect_tls_loopback(port)
+  use <- exception.defer(fn() { close_tls_socket(socket) })
+
+  send_tls_raw(socket, bit_array.from_string(raw_request))
+  let assert Ok(headers) = bit_array.to_string(read_tls_headers(socket, <<>>))
+  let body = read_tls_until_eof(socket, <<>>)
+  #(headers, body)
+}
+
+fn connect_tls_loopback(port: Int) -> TlsSocket {
+  let assert Ok(socket) = tls_connect(port, socket_timeout_ms)
+  socket
+}
+
+fn read_tls_headers(socket: TlsSocket, headers: BitArray) -> BitArray {
+  let assert Ok(byte) = tls_recv(socket, 1, socket_timeout_ms)
+  let headers = bit_array.append(headers, byte)
+  let end = bit_array.byte_size(headers) - 4
+  case bit_array.slice(headers, end, 4) {
+    Ok(<<"\r\n\r\n":utf8>>) -> headers
+    _ -> read_tls_headers(socket, headers)
+  }
+}
+
+fn read_tls_until_eof(socket: TlsSocket, acc: BitArray) -> BitArray {
+  case tls_recv(socket, 0, socket_timeout_ms) {
+    Ok(chunk) -> read_tls_until_eof(socket, bit_array.append(acc, chunk))
+    Error(reason) -> {
+      assert reason == atom.create("closed")
+      acc
+    }
+  }
+}
+
+fn send_tls_raw(socket: TlsSocket, bytes: BitArray) -> Nil {
+  assert tls_send(socket, bytes) == atom.to_dynamic(atom.create("ok"))
+}
+
+@external(erlang, "websocket_tls_ffi", "create_tls_files")
+fn create_tls_files() -> #(String, String, String)
+
+@external(erlang, "websocket_tls_ffi", "cleanup_tls_files")
+fn cleanup_tls_files(dir: String) -> Nil
+
+@external(erlang, "websocket_tls_ffi", "connect")
+fn tls_connect(port: Int, timeout: Int) -> Result(TlsSocket, Dynamic)
+
+@external(erlang, "websocket_tls_ffi", "recv")
+fn tls_recv(
+  socket: TlsSocket,
+  length: Int,
+  timeout: Int,
+) -> Result(BitArray, Atom)
+
+@external(erlang, "websocket_tls_ffi", "send")
+fn tls_send(socket: TlsSocket, bytes: BitArray) -> Dynamic
+
+@external(erlang, "websocket_tls_ffi", "close")
+fn close_tls_socket(socket: TlsSocket) -> Nil

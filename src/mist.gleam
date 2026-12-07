@@ -665,10 +665,12 @@ pub fn websocket(
       }
 
       let factory_supervisor = factory.get_by_name(request.body.factory_name)
-      case factory.start_child(factory_supervisor, start) {
-        Ok(started) ->
+      case
+        exception.rescue(fn() { factory.start_child(factory_supervisor, start) })
+      {
+        Ok(Ok(started)) ->
           handoff_websocket(socket, transport, started.data, handoff_reply)
-        Error(start_error) -> {
+        Ok(Error(start_error)) -> {
           let msg = case start_error {
             actor.InitTimeout -> "init timed out"
             actor.InitFailed(reason) -> "init failed: " <> reason
@@ -677,22 +679,10 @@ pub fn websocket(
             // TODO:  provide reason maybe???
             actor.InitExited(process.Abnormal(..)) -> "init exited abnormally"
           }
-          logging.log(
-            logging.Error,
-            "Failed to start WebSocket process: " <> msg,
-          )
-          let _ =
-            transport.send(
-              transport,
-              socket,
-              gramps_websocket.encode_close_frame(
-                gramps_websocket.UnexpectedCondition(<<>>),
-                None,
-              ),
-            )
-          let _ = transport.close(transport, socket)
-          response.new(200) |> response.set_body(Websocket)
+          fail_post_upgrade_start(socket, transport, msg)
         }
+        Error(err) ->
+          fail_post_upgrade_start(socket, transport, string.inspect(err))
       }
     }
     Error(http.InvalidUpgrade) -> {
@@ -704,6 +694,25 @@ pub fn websocket(
       response.new(200) |> response.set_body(Websocket)
     }
   }
+}
+
+fn fail_post_upgrade_start(
+  socket: glisten.Socket,
+  transport: transport.Transport,
+  msg: String,
+) -> Response(ResponseData) {
+  logging.log(logging.Error, "Failed to start WebSocket process: " <> msg)
+  let _ =
+    transport.send(
+      transport,
+      socket,
+      gramps_websocket.encode_close_frame(
+        gramps_websocket.UnexpectedCondition(<<>>),
+        None,
+      ),
+    )
+  let _ = transport.close(transport, socket)
+  response.new(200) |> response.set_body(Websocket)
 }
 
 @internal
